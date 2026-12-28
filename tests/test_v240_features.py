@@ -35,7 +35,9 @@ class ArchiveAndTemplateTests(_IsolatedArchiveMixin, unittest.TestCase):
 
     def test_record_persist_and_clear(self):
         key = "bili:BV1xx411c7mD:p1"
-        server.record_download(key, "测试视频", r"D:\下载\test.mp4", 1234, "https://www.bilibili.com/video/BV1xx411c7mD")
+        media = Path(self._tmp.name) / "test.mp4"
+        media.write_bytes(b"video")
+        server.record_download(key, "测试视频", str(media), 1234, "https://www.bilibili.com/video/BV1xx411c7mD")
         self.assertTrue(server.get_download_record(key=key)["title"] == "测试视频")
         # 清空内存缓存后应从文件重新加载
         server._archive_cache_path = None
@@ -46,9 +48,24 @@ class ArchiveAndTemplateTests(_IsolatedArchiveMixin, unittest.TestCase):
         self.assertEqual(server.clear_download_archive(), 1)
         self.assertEqual(server.get_download_record(key=key), {})
 
+    def test_missing_local_file_clears_stale_record(self):
+        key = "xhs:65ab12cd34ef567890abcdef"
+        media = Path(self._tmp.name) / "note.jpg"
+        media.write_bytes(b"img")
+        server.record_download(key, "已删除作品", str(media), 3, "https://www.xiaohongshu.com/explore/65ab12cd34ef567890abcdef")
+        self.assertTrue(server.get_download_record(key=key))
+        media.unlink()
+        self.assertEqual(server.get_download_record(key=key), {})
+        # 再次读取仍为空，说明失效记录已从档案文件移除，可重新下载
+        server._archive_cache_path = None
+        server._archive_cache.clear()
+        self.assertEqual(server.get_download_record(key=key), {})
+
     def test_finish_session_and_playlist_marks(self):
         url = "https://www.bilibili.com/video/BV1xx411c7mD"
-        server.record_download("bili:BV1xx411c7mD:p1", "已下载视频", "a.mp4", 10, url)
+        media = Path(self._tmp.name) / "a.mp4"
+        media.write_bytes(b"x")
+        server.record_download("bili:BV1xx411c7mD:p1", "已下载视频", str(media), 10, url)
         session = {
             "engine": "direct", "source_url": url,
             "internal_options": {"v0": {"id": "v0"}},

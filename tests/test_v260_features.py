@@ -50,9 +50,13 @@ class SupportUiContractTests(unittest.TestCase):
         self.assertTrue(QR_PATH.is_file())
         with Image.open(QR_PATH) as im:
             self.assertEqual(im.format, "PNG")
-            self.assertEqual(im.size, (222, 301))
+            self.assertEqual(im.size, (666, 903))
         # 仓库以纯文本 b64 保存收款码，静态 PNG 由 tools/make_icon.py 还原
         self.assertEqual(base64.b64decode(QR_B64.read_text(encoding="ascii")), QR_PATH.read_bytes())
+        # 设置弹窗固定高度并预留滚动条槽位，切换分页时不跳动
+        self.assertIn("height:min(740px,90dvh)", self.html)
+        self.assertIn("scrollbar-gutter:stable", self.html)
+        self.assertIn(".settings-pane.active{display:block}", self.html)
 
     def test_support_modal_open_close_and_escape_order(self):
         self.assertIn("function openSupport(){ $('#supportModal').classList.remove('hidden'); }", self.html)
@@ -116,7 +120,7 @@ class SupportAssetRouteTests(unittest.TestCase):
         self.assertTrue(body.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(body, QR_PATH.read_bytes())
         with Image.open(BytesIO(body)) as im:
-            self.assertEqual(im.size, (222, 301))
+            self.assertEqual(im.size, (666, 903))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""闪下载 2.0 · 桌面窗口入口
+"""闪下载 · 桌面窗口入口
 
 运行方式：
     python app.py                 # 开发模式（项目 venv）
@@ -384,6 +384,12 @@ def main() -> int:
     httpd = None
     try:
         server.bootstrap()
+        try:
+            cleaned = server.cleanup_stale_homepage_browsers()
+            if cleaned:
+                log(f"已清理 {cleaned} 个残留的主页抓取无头 Edge 进程")
+        except Exception:
+            log("清理残留主页浏览器失败（忽略）:\n" + traceback.format_exc())
         port = pick_port()
         httpd = server.start_server(HOST, port)
         url = f"http://{HOST}:{port}/"
@@ -400,6 +406,10 @@ def main() -> int:
         show_message("闪下载启动失败，详细信息已写入日志：\n" + (str(_LOG_PATH) if _LOG_PATH else "（日志不可用）"), error=True)
         return 1
     finally:
+        try:
+            server.cleanup_stale_homepage_browsers()
+        except Exception:
+            log("退出清理残留主页浏览器失败（忽略）:\n" + traceback.format_exc())
         if httpd is not None:
             try:
                 server.stop_server(httpd)

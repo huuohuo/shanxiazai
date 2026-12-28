@@ -52,8 +52,19 @@ class UiContractTests(unittest.TestCase):
 
     def test_download_button_hint_does_not_repeat_label(self):
         self.assertIn('id="btnDownloadText"', self.markup)
-        self.assertIn("var mainText = opt.kind === 'gallery' ? '打包下载' : '下载所选';", self.html)
-        self.assertNotIn("(opt.kind === 'gallery' ? '打包下载' : '下载所选') + ' · ' + (opt.label", self.html)
+        self.assertIn("var mainText = opt.kind === 'gallery' ? '下载图片' : '下载所选';", self.html)
+        self.assertNotIn("(opt.kind === 'gallery' ? '下载图片' : '下载所选') + ' · ' + (opt.label", self.html)
+
+    def test_settings_limit_annotations(self):
+        for text in (
+            "同时下载数（最多 4）",
+            "批量链接数（最多 50）",
+            "批量结果数（最多 100）",
+            "合集入队上限（最多 100）",
+            "主页抓取上限（最多 500）",
+            "限速 KB/s（0 不限，最高 102400）",
+        ):
+            self.assertIn(text, self.markup)
 
     def test_version_fallbacks_match_single_source(self):
         short = ".".join(VERSION.split(".")[:2])

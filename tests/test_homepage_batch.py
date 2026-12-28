@@ -271,8 +271,9 @@ class HomepageBrowserIntegrationTests(unittest.TestCase):
             with mock.patch.object(server, "DATA_DIR", tmp):
                 xhs = server.parse_profile_with_browser(
                     f"http://127.0.0.1:{port}/xhs/profile/abc",
-                    {"platform": "xiaohongshu", "label": "小红书主页"}, 10)
+                    {"platform": "xiaohongshu", "label": "小红书主页"}, 500)
                 self.assertEqual(xhs["homepage"]["platform"], "xiaohongshu")
+                self.assertEqual(xhs["homepage"]["limit"], 500)
                 self.assertTrue(xhs["homepage"]["experimental"])
                 self.assertEqual(xhs["playlist"]["count"], 2)
                 self.assertEqual(xhs["info"]["title"], "测试博主")

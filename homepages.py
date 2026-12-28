@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import html as html_lib
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -21,6 +22,7 @@ DESKTOP_UA = (
 )
 
 SHORT_HOSTS = {"xhslink.com", "v.douyin.com", "v.kuaishou.com"}
+MAX_HOMEPAGE_ITEMS = 500
 
 PLATFORM_LABELS = {
     "bilibili": "哔哩哔哩 UP 主",
@@ -38,7 +40,10 @@ _BILI_LIST_RE = re.compile(
 _DOUYIN_PROFILE_RE = re.compile(r"^/(?:share/)?user/([A-Za-z0-9_-]{6,})/?$")
 _XHS_PROFILE_RE = re.compile(r"^/user/profile/([0-9a-zA-Z]{6,})/?$")
 _KUAISHOU_PROFILE_RE = re.compile(r"^/profile/([A-Za-z0-9_-]{6,})/?$")
-_XHS_NOTE_RE = re.compile(r"/(?:explore|discovery/item)/([0-9a-fA-F]{8,})")
+# 小红书笔记链接：/explore/<id>、/discovery/item/<id>，以及主页卡片里的 /user/profile/<uid>/<id>
+_XHS_NOTE_ID_RE = re.compile(
+    r"/(?:explore|discovery/item)/([0-9a-fA-F]{8,})|/user/profile/[0-9a-zA-Z]+/([0-9a-fA-F]{8,})"
+)
 _DOUYIN_ITEM_RE = re.compile(r"/(?:video|note|slides)/(\d{15,25})")
 
 
@@ -66,16 +71,68 @@ def is_profile_short_url(url: str) -> bool:
     return host_of(url) in SHORT_HOSTS
 
 
-def resolve_short_url(url: str, timeout: float = 6.0) -> str:
-    """解析小红书 / 抖音 / 快手分享短链；失败时返回原链接。"""
-    if not is_profile_short_url(url):
-        return url
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """只取短链的第一跳 Location，不继续跟随到登录页。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def unwrap_login_redirect(url: str) -> str:
+    """小红书未登录时会跳到 /login?redirectPath=<真实地址>，这里还原真实地址。"""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": DESKTOP_UA})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.geturl() or url
+        p = urllib.parse.urlparse(url or "")
+        host = (p.hostname or "").lower()
+        if not host.endswith("xiaohongshu.com") or not (p.path or "").startswith("/login"):
+            return url
+        qs = urllib.parse.parse_qs(p.query or "")
+        target = (qs.get("redirectPath") or [""])[0].strip()
+        if not target or not host_of(target).endswith("xiaohongshu.com"):
+            return url
+        tp = urllib.parse.urlparse(target)
+        return urllib.parse.urlunparse(("https", tp.netloc, tp.path, tp.params, tp.query, ""))
     except Exception:
         return url
+
+
+def resolve_short_url(url: str, timeout: float = 6.0) -> str:
+    """解析小红书 / 抖音 / 快手分享短链；失败时返回原链接。
+
+    不能直接 urlopen 跟随重定向：小红书会把未登录的请求跳到 /login，
+    导致主页短链被误判成登录页。这里只读第一跳 Location，并还原 redirectPath。
+    """
+    if not is_profile_short_url(url):
+        return url
+    target = url
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": DESKTOP_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        })
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                target = r.geturl() or url
+        except urllib.error.HTTPError as exc:
+            loc = exc.headers.get("Location") if exc.headers else ""
+            target = urllib.parse.urljoin(url, loc) if loc else url
+    except Exception:
+        target = url
+    target = unwrap_login_redirect(target)
+    if host_of(target).endswith("xiaohongshu.com") and target.startswith("http://"):
+        target = "https://" + target[7:]
+    return target
+
+
+def xhs_note_id(url: str) -> str:
+    """从 /explore/<id>、/discovery/item/<id> 或 /user/profile/<uid>/<id> 提取笔记 ID。"""
+    try:
+        m = _XHS_NOTE_ID_RE.search(urllib.parse.urlparse(url or "").path or "")
+        if not m:
+            return ""
+        return (m.group(1) or m.group(2) or "").lower()
+    except Exception:
+        return ""
 
 
 def detect_homepage(url: str):
@@ -229,11 +286,10 @@ def _xhs_note_url(href: str, base: str):
     full = _norm_href(href, base)
     if not full:
         return ""
-    p = urllib.parse.urlparse(full)
-    m = _XHS_NOTE_RE.search(p.path or "")
-    if not m:
+    nid = xhs_note_id(full)
+    if not nid:
         return ""
-    nid = m.group(1).lower()
+    p = urllib.parse.urlparse(full)
     qs = urllib.parse.parse_qs(p.query or "")
     keep = []
     for k in ("xsec_token", "xsec_source"):
@@ -259,25 +315,42 @@ def _douyin_item_url(href: str, base: str):
 
 def extract_profile_entries(platform: str, anchors, limit: int, page_text: str = "") -> list:
     """把浏览器抓回的锚点（href/title）整理成去重后的作品条目列表。"""
-    limit = max(1, min(100, int(limit or 30)))
+    limit = max(1, min(MAX_HOMEPAGE_ITEMS, int(limit or 30)))
     entries = []
     seen = set()
     if platform == "xiaohongshu":
         base = "https://www.xiaohongshu.com"
+        by_id = {}
         for a in anchors or []:
             if not isinstance(a, dict):
                 continue
             url = _xhs_note_url(a.get("href") or "", base)
             if not url:
                 continue
-            m = _XHS_NOTE_RE.search(urllib.parse.urlparse(url).path or "")
-            nid = m.group(1).lower() if m else url
-            if nid in seen:
+            nid = xhs_note_id(url)
+            if not nid:
                 continue
-            seen.add(nid)
+            title = _clean_title(a.get("title"), "")
+            if nid in by_id:
+                existing = by_id[nid]
+                # 主页卡片同时有隐藏的 /explore/<id> 和带 xsec_token 的卡片链接；
+                # 后者才能让后续单条解析 / 下载拿到有效令牌。
+                if "xsec_token=" in url and "xsec_token=" not in existing.get("url", ""):
+                    existing["url"] = url
+                    if title:
+                        existing["title"] = title
+                if (not existing.get("title") or existing["title"].startswith("小红书笔记 ")) and title:
+                    existing["title"] = title
+                continue
             idx = len(entries) + 1
-            title = _clean_title(a.get("title"), f"小红书笔记 {idx}")
-            entries.append({"index": idx, "title": title, "duration": None, "url": url})
+            entry = {
+                "index": idx,
+                "title": title or f"小红书笔记 {idx}",
+                "duration": None,
+                "url": url,
+            }
+            by_id[nid] = entry
+            entries.append(entry)
             if len(entries) >= limit:
                 break
         return entries
@@ -302,6 +375,25 @@ def extract_profile_entries(platform: str, anchors, limit: int, page_text: str =
                 break
         return entries
 
+    return entries
+
+
+def apply_xhs_tokens(entries: list, tokens: dict) -> list:
+    """用页面初始状态里的 noteId -> xsecToken 补全缺失令牌的笔记链接。"""
+    if not isinstance(tokens, dict) or not tokens:
+        return entries
+    for e in entries or []:
+        if not isinstance(e, dict) or "xsec_token=" in e.get("url", ""):
+            continue
+        nid = xhs_note_id(e.get("url") or "")
+        if not nid:
+            continue
+        tok = tokens.get(nid) or tokens.get(nid.lower()) or tokens.get(nid.upper())
+        if not tok:
+            continue
+        e["url"] = f"https://www.xiaohongshu.com/explore/{nid}?" + urllib.parse.urlencode(
+            {"xsec_token": str(tok), "xsec_source": "pc_user"}
+        )
     return entries
 
 

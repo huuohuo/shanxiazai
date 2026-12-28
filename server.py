@@ -162,12 +162,13 @@ def _load_ytdlp_with_override():
 
 try:
     yt_dlp = _load_ytdlp_with_override()
-    from yt_dlp.utils import DownloadCancelled, DownloadError
+    from yt_dlp.utils import DownloadCancelled, DownloadError, js_to_json as _ytdlp_js_to_json
     YTDLP_VERSION = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
 except Exception as _exc:  # pragma: no cover
     yt_dlp = None
     DownloadCancelled = Exception  # type: ignore
     DownloadError = Exception  # type: ignore
+    _ytdlp_js_to_json = None
     YTDLP_VERSION = "missing"
 
 FFMPEG_EXE = ""
@@ -377,7 +378,7 @@ def load_settings() -> None:
                         ("batch_links", 1, 50),
                         ("batch_items", 1, 100),
                         ("playlist_jobs", 1, 100),
-                        ("homepage_items", 1, 100),
+                        ("homepage_items", 1, homepages.MAX_HOMEPAGE_ITEMS),
                     ):
                         v = raw.get(key)
                         if isinstance(v, int) and lo <= v <= hi:
@@ -503,7 +504,7 @@ def update_settings(payload: dict) -> dict:
             ("batch_links", "单次批量链接数", 1, 50),
             ("batch_items", "单次批量结果数", 1, 100),
             ("playlist_jobs", "单次合集入队数", 1, 100),
-            ("homepage_items", "主页批量抓取上限", 1, 100),
+            ("homepage_items", "主页批量抓取上限", 1, homepages.MAX_HOMEPAGE_ITEMS),
         ):
             if key in payload:
                 try:
@@ -644,8 +645,17 @@ def get_download_record(url: str = "", info: dict = None, key: str = "") -> dict
     if not key:
         return {}
     with _archive_lock:
-        rec = _archive_store_locked().get(key)
-        return dict(rec) if isinstance(rec, dict) else {}
+        store = _archive_store_locked()
+        rec = store.get(key)
+        if not isinstance(rec, dict):
+            return {}
+        path = str(rec.get("path") or "").strip()
+        if path and not os.path.exists(path):
+            # 本地文件/目录已被删除：清掉失效档案，避免一直显示「已下载」并跳过重新下载
+            store.pop(key, None)
+            _save_archive_locked()
+            return {}
+        return dict(rec)
 
 
 def record_download(key: str, title: str, filepath: str = "", size=None, url: str = "") -> None:
@@ -1612,24 +1622,302 @@ def _homepage_profile_dir(platform: str) -> Path:
     return d
 
 
+def _homepage_debug_state_file(platform: str) -> Path:
+    return _homepage_profile_dir(platform).parent / f"{platform}_debug.json"
+
+
+def _cdp_http_json(port: int, path: str, method: str = "GET", timeout: float = 2.0):
+    req = urllib.request.Request(f"http://127.0.0.1:{int(port)}{path}", method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read().decode("utf-8", "replace")
+    return json.loads(raw) if raw.strip() else {}
+
+
+def _cdp_endpoint_alive(port: int) -> bool:
+    if not port:
+        return False
+    try:
+        info = _cdp_http_json(port, "/json/version", timeout=0.8)
+        return isinstance(info, dict) and bool(info.get("webSocketDebuggerUrl"))
+    except Exception:
+        return False
+
+
+def _read_homepage_debug_port(platform: str) -> int:
+    """返回仍在运行的主页登录浏览器调试端口；浏览器已关闭时返回 0。"""
+    try:
+        raw = json.loads(_homepage_debug_state_file(platform).read_text(encoding="utf-8"))
+        port = int(raw.get("port") or 0)
+    except Exception:
+        return 0
+    return port if _cdp_endpoint_alive(port) else 0
+
+
+def _wait_cdp_endpoint(port: int, timeout: float = 8.0) -> bool:
+    """等待 Edge 调试端口就绪；进程刚启动时 /json/version 需要一点时间。"""
+    deadline = time.time() + max(0.5, timeout)
+    while time.time() < deadline:
+        if _cdp_endpoint_alive(port):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def _kill_process_tree(pid: int) -> None:
+    if not pid:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=4, creationflags=0x08000000,
+            )
+        else:
+            os.kill(pid, 15)
+    except Exception:
+        pass
+
+
+def _kill_stale_headless_browsers(profile_dir: Path) -> int:
+    """清理占用主页配置目录的残留无头 Edge，避免新浏览器被旧进程接管而调试端口起不来。"""
+    if os.name != "nt":
+        return 0
+    try:
+        if not (profile_dir / "lockfile").exists() and not (profile_dir / "SingletonLock").exists():
+            return 0
+    except Exception:
+        return 0
+    target = str(profile_dir).replace("/", "\\").rstrip("\\").lower()
+    if not target:
+        return 0
+    ps = (
+        "$p = '" + target.replace("'", "''") + "'; "
+        "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($p) -and $_.CommandLine.ToLower().Contains('--headless') } | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    pids = []
+    try:
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", ps],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8,
+            creationflags=0x08000000,
+        )
+        for line in (out.stdout or b"").decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if line.isdigit() and int(line) > 0:
+                pids.append(int(line))
+    except Exception as exc:
+        _edge_log(f"扫描残留无头 Edge 失败: {exc!r}")
+        return 0
+    killed = 0
+    for pid in pids:
+        _kill_process_tree(pid)
+        killed += 1
+    if killed:
+        _edge_log(f"已清理 {killed} 个残留无头 Edge 进程 ({profile_dir.name})")
+        time.sleep(0.3)
+    return killed
+
+
+def cleanup_stale_homepage_browsers() -> int:
+    """应用启动 / 退出时清理残留的主页抓取无头 Edge；保留仍在运行的登录浏览器。"""
+    total = 0
+    for platform in ("xiaohongshu", "douyin"):
+        try:
+            if _read_homepage_debug_port(platform):
+                continue
+            profile_dir = _homepage_profile_dir(platform)
+            total += _kill_stale_headless_browsers(profile_dir)
+            state_file = _homepage_debug_state_file(platform)
+            if state_file.exists():
+                try:
+                    state_file.unlink()
+                except Exception:
+                    pass
+        except Exception as exc:
+            _edge_log(f"清理残留主页浏览器失败({platform}): {exc!r}")
+    return total
+
+
+def _cdp_open_tab(port: int, url: str = "about:blank"):
+    """在已运行的登录浏览器里新开一个后台标签页并返回 (target_id, ws_url)。"""
+    query = urllib.parse.quote(url or "about:blank", safe=":/?&=#%")
+    last_exc = None
+    for method in ("PUT", "GET"):
+        try:
+            data = _cdp_http_json(port, f"/json/new?{query}", method=method, timeout=2.5)
+            if isinstance(data, dict) and data.get("webSocketDebuggerUrl"):
+                return str(data.get("id") or ""), str(data.get("webSocketDebuggerUrl"))
+        except Exception as exc:
+            last_exc = exc
+    if last_exc:
+        _edge_log(f"CDP 新开标签页失败: {last_exc!r}")
+    return "", ""
+
+
+def _cdp_close_tab(port: int, tab_id: str) -> None:
+    if not port or not tab_id:
+        return
+    try:
+        _cdp_http_json(port, f"/json/close/{urllib.parse.quote(tab_id)}", timeout=1.5)
+    except Exception:
+        pass
+
+
+def _cdp_browser_call(port: int, method: str, params: dict = None, timeout: float = 4.0):
+    """在浏览器级 CDP 上调用方法（如 Storage.getCookies），不新开可见标签页。"""
+    info = _cdp_http_json(port, "/json/version", timeout=1.5)
+    ws_url = (info or {}).get("webSocketDebuggerUrl")
+    if not ws_url or not _HAS_WEBSOCKET:
+        return None
+    ws = websocket.create_connection(ws_url, timeout=min(2.5, timeout), suppress_origin=True)
+    try:
+        cdp = _CDPClient(ws)
+        return cdp.call(method, params or {}, timeout=timeout)
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+
+def _file_readable(path: Path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            f.read(16)
+        return True
+    except OSError:
+        return False
+
+
+def _is_xhs_url(url: str) -> bool:
+    h = host_of(url)
+    return h.endswith("xiaohongshu.com") or h == "xhslink.com" or h.endswith(".xhslink.com")
+
+
+def _write_xhs_netscape_cookies(cookies: list) -> str:
+    """把浏览器拿到的 Cookie 写成 yt-dlp 可读的 Netscape cookies.txt；无有效 Cookie 返回空串。"""
+    picked = [
+        c for c in (cookies or [])
+        if isinstance(c, dict) and str(c.get("name") or "") and str(c.get("domain") or "").lower().endswith("xiaohongshu.com")
+    ]
+    if not picked:
+        return ""
+    try:
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        path = TEMP_DIR / "xhs_cookies.txt"
+        jar = http.cookiejar.MozillaCookieJar(str(path))
+        for c in picked:
+            domain = str(c.get("domain") or "")
+            expires = c.get("expires")
+            try:
+                exp = int(float(expires)) if expires is not None and float(expires) > 0 else None
+            except Exception:
+                exp = None
+            ck = http.cookiejar.Cookie(
+                version=0, name=str(c.get("name") or ""), value=str(c.get("value") or ""),
+                port=None, port_specified=False,
+                domain=domain, domain_specified=domain.startswith("."), domain_initial_dot=domain.startswith("."),
+                path=str(c.get("path") or "/"), path_specified=True,
+                secure=bool(c.get("secure", True)), expires=exp,
+                discard=exp is None, comment=None, comment_url=None, rest={}, rfc2109=False,
+            )
+            jar.set_cookie(ck)
+        jar.save(ignore_discard=True, ignore_expires=True)
+        return str(path)
+    except Exception as exc:
+        _edge_log(f"写小红书 Cookie 文件失败: {exc!r}")
+        return ""
+
+
+def _xhs_cookie_file_from_live_browser() -> str:
+    """登录浏览器还开着时，通过 CDP 导出小红书 Cookie（避免数据库被占用读不到）。"""
+    port = _read_homepage_debug_port("xiaohongshu")
+    if not port or not _HAS_WEBSOCKET:
+        return ""
+    cookies = None
+    try:
+        res = _cdp_browser_call(port, "Storage.getCookies", timeout=4.0)
+        if isinstance(res, dict) and isinstance(res.get("cookies"), list):
+            cookies = res["cookies"]
+    except Exception as exc:
+        _edge_log(f"CDP Storage.getCookies 失败: {exc!r}")
+    if cookies is None:
+        ws = None
+        try:
+            targets = _cdp_http_json(port, "/json/list", timeout=1.5) or []
+            ws_url = next((t.get("webSocketDebuggerUrl") for t in targets if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")), "")
+            if ws_url:
+                ws = websocket.create_connection(ws_url, timeout=2.5, suppress_origin=True)
+                cdp = _CDPClient(ws)
+                res = cdp.call("Network.getAllCookies", timeout=4.0)
+                cookies = res.get("cookies") if isinstance(res, dict) else None
+        except Exception as exc:
+            _edge_log(f"CDP Network.getAllCookies 失败: {exc!r}")
+        finally:
+            try:
+                if ws is not None:
+                    ws.close()
+            except Exception:
+                pass
+    if not cookies:
+        return ""
+    return _write_xhs_netscape_cookies(cookies)
+
+
 def open_homepage_login(platform: str) -> dict:
-    """打开带独立配置的可见 Edge，供用户登录小红书 / 抖音后抓取主页（实验性）。"""
+    """打开带独立配置的可见 Edge，供用户登录小红书 / 抖音后抓取主页（实验性）。
+
+    同时开启本地调试端口：用户即使不关闭登录窗口，后面的主页抓取也能直接复用已登录的浏览器。
+    """
     platform = str(platform or "").strip().lower()
     login_url = _HOMEPAGE_LOGIN_URLS.get(platform)
     if not login_url:
         raise UserError("这个平台暂不支持主页抓取登录")
+    name = _HOMEPAGE_NAMES.get(platform, platform)
     edge = _find_edge_exe()
     if not edge:
         raise UserError("未找到 Microsoft Edge，无法打开主页抓取登录浏览器")
     profile_dir = _homepage_profile_dir(platform)
+    live_port = _read_homepage_debug_port(platform)
+    if live_port:
+        # 已登录浏览器还开着：新开一个标签页展示该平台，方便重新登录或切换账号
+        tab_id, _ = _cdp_open_tab(live_port, login_url)
+        if tab_id:
+            return {"started": True, "platform": platform, "reused": True}
+        raise UserError(f"{name}登录浏览器已打开，但无法新建标签页：请关闭已打开的登录窗口后重试")
+    # 先清理上次抓取残留的无头 Edge，否则同一配置目录会被旧进程占用，新窗口和调试端口都起不来
+    _kill_stale_headless_browsers(profile_dir)
+    state_file = _homepage_debug_state_file(platform)
+    if state_file.exists():
+        try:
+            state_file.unlink()
+        except Exception:
+            pass
+    port = _pick_local_port()
     args = [
         edge, f"--user-data-dir={profile_dir}", "--no-first-run", "--disable-extensions",
-        "--mute-audio", "--window-size=1366,900", "--new-window", login_url,
+        "--mute-audio", "--window-size=1366,900", "--remote-allow-origins=*",
+        f"--remote-debugging-port={port}", "--new-window", login_url,
     ]
     try:
-        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as exc:
         raise UserError(f"打开浏览器失败：{str(exc)[:100]}")
+    if not _wait_cdp_endpoint(port, timeout=8.0):
+        _kill_process_tree(int(proc.pid))
+        raise UserError(
+            f"打开{name}登录窗口失败：请先关闭已打开的{name}登录窗口或残留 Edge 进程后重试；"
+            "若仍失败请重启闪下载"
+        )
+    try:
+        atomic_write_json(state_file, {
+            "port": port, "pid": int(proc.pid), "updated": now_ts(),
+        })
+    except Exception:
+        traceback.print_exc()
     return {"started": True, "platform": platform}
 
 
@@ -1637,13 +1925,12 @@ def _homepage_browser_error(platform: str, reason: str) -> str:
     name = _HOMEPAGE_NAMES.get(platform, platform)
     if reason == "login":
         return (
-            f"{name}主页需要登录：请到「设置 → 账号 → 主页批量抓取登录」点「打开{name}浏览器」，"
-            "登录后关闭该浏览器窗口，再回来重试解析。"
+            f"{name}需要登录：请到「设置 → 账号」点「{name}登录」完成登录，"
+            "登录窗口保持打开或关闭都可以，回来重试解析即可。"
         )
     if reason == "captcha":
         return (
-            f"{name}主页触发了验证 / 风控：请稍后重试，或在「设置 → 账号 → 主页批量抓取登录」"
-            f"打开{name}浏览器完成验证后再试。"
+            f"{name}触发了验证 / 风控：请在「设置 → 账号」点「{name}登录」打开浏览器完成验证后重试。"
         )
     if reason == "empty":
         return (
@@ -1684,11 +1971,34 @@ _HOMEPAGE_COLLECT_JS = r"""
     title = String(title || '').replace(/\s+/g, ' ').slice(0, 160);
     out.push({href: href, title: title});
   });
+  const tokens = {};
+  try {
+    const seenState = new Set();
+    let visited = 0;
+    const scan = (obj, depth) => {
+      if (!obj || typeof obj !== 'object' || depth > 8 || visited > 15000 || seenState.has(obj)) return;
+      seenState.add(obj);
+      visited += 1;
+      if (typeof obj.id === 'string' && typeof obj.xsecToken === 'string' && obj.xsecToken) {
+        tokens[obj.id.toLowerCase()] = obj.xsecToken;
+      }
+      if (Array.isArray(obj)) {
+        for (let i = 0; i < obj.length && visited <= 15000; i++) scan(obj[i], depth + 1);
+      } else {
+        for (const k of Object.keys(obj)) {
+          if (visited > 15000) break;
+          scan(obj[k], depth + 1);
+        }
+      }
+    };
+    if (window.__INITIAL_STATE__) scan(window.__INITIAL_STATE__, 0);
+  } catch (e) {}
   return {
     url: location.href,
     title: document.title || '',
     body: (document.body ? document.body.innerText : '').slice(0, 5000),
     anchors: out.slice(0, 3000),
+    tokens: tokens,
     height: document.documentElement ? document.documentElement.scrollHeight : 0
   };
 })()
@@ -1730,7 +2040,7 @@ def parse_profile_with_browser(url: str, info: dict, limit: int, progress_cb=Non
     edge = _find_edge_exe()
     if not edge:
         raise UserError("未找到 Microsoft Edge，无法抓取主页")
-    limit = max(1, min(50, int(limit or 30)))
+    limit = max(1, min(homepages.MAX_HOMEPAGE_ITEMS, int(limit or 30)))
     _report(0, "正在打开主页…")
     if not _HOMEPAGE_EDGE_SLOT.acquire(timeout=6.0):
         raise UserError("主页抓取浏览器正忙，请稍后再试")
@@ -1739,38 +2049,76 @@ def parse_profile_with_browser(url: str, info: dict, limit: int, progress_cb=Non
         raise HomepageCancelled()
     proc = None
     ws = None
+    live_tab_id = ""
+    live_port = 0
     try:
-        port = _pick_local_port()
-        profile_dir = _homepage_profile_dir(platform)
-        args = [
-            edge, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
-            "--mute-audio", "--disable-blink-features=AutomationControlled", "--log-level=3",
-            "--lang=zh-CN", "--remote-allow-origins=*", f"--remote-debugging-port={port}",
-            f"--user-data-dir={profile_dir}", "--window-size=1366,1000", "about:blank",
-        ]
-        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
-        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-        ws_url = None
-        deadline = time.time() + 7.0
-        while time.time() < deadline and ws_url is None:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=0.8) as r:
-                    targets = json.loads(r.read().decode("utf-8", "replace"))
-                for t in targets:
-                    if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                        ws_url = t["webSocketDebuggerUrl"]
-                        break
-            except Exception:
-                time.sleep(0.12)
-        if not ws_url:
-            raise UserError(
-                f"无头 Edge 调试端口未就绪：请先关闭之前打开的{name}登录浏览器窗口后重试，"
-                "或检查安全软件是否拦截了 Edge 调试端口"
-            )
-        ws = websocket.create_connection(ws_url, timeout=2.5, suppress_origin=True)
-        cdp = _CDPClient(ws)
-        cdp.call("Page.enable", timeout=3)
-        cdp.call("Runtime.enable", timeout=3)
+        port = 0
+        cdp = None
+        # 优先复用还开着的登录浏览器（用户不用先关窗口），在后台新标签页里抓取
+        live_port = _read_homepage_debug_port(platform)
+        if live_port:
+            tab_id, live_ws_url = _cdp_open_tab(live_port, "about:blank")
+            if live_ws_url:
+                try:
+                    ws = websocket.create_connection(live_ws_url, timeout=2.5, suppress_origin=True)
+                    cdp = _CDPClient(ws)
+                    cdp.call("Page.enable", timeout=3)
+                    cdp.call("Runtime.enable", timeout=3)
+                    live_tab_id = tab_id
+                    port = live_port
+                except Exception:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    ws = None
+                    cdp = None
+                    _cdp_close_tab(live_port, tab_id)
+            if cdp is None:
+                raise UserError(
+                    f"{name}登录浏览器正在运行，但调试连接失败：请关闭已打开的{name}登录窗口，"
+                    f"再在「设置 → 账号」重新点「{name}登录」"
+                )
+        if cdp is None:
+            port = _pick_local_port()
+            profile_dir = _homepage_profile_dir(platform)
+            # 清理上次残留的无头 Edge，避免配置目录锁冲突导致新进程被接管、调试端口起不来
+            _kill_stale_headless_browsers(profile_dir)
+            state_file = _homepage_debug_state_file(platform)
+            if state_file.exists():
+                try:
+                    state_file.unlink()
+                except Exception:
+                    pass
+            args = [
+                edge, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
+                "--mute-audio", "--disable-blink-features=AutomationControlled", "--log-level=3",
+                "--lang=zh-CN", "--remote-allow-origins=*", f"--remote-debugging-port={port}",
+                f"--user-data-dir={profile_dir}", "--window-size=1366,1000", "about:blank",
+            ]
+            flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+            ws_url = None
+            deadline = time.time() + 7.0
+            while time.time() < deadline and ws_url is None:
+                try:
+                    targets = _cdp_http_json(port, "/json/list", timeout=0.8) or []
+                    for t in targets:
+                        if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                            ws_url = t["webSocketDebuggerUrl"]
+                            break
+                except Exception:
+                    time.sleep(0.12)
+            if not ws_url:
+                raise UserError(
+                    f"无法启动{name}抓取浏览器：已清理残留无头进程但仍启动失败。"
+                    f"请关闭已打开的{name}登录窗口后重试，或重启闪下载；"
+                    "若仍失败请检查安全软件是否拦截了 Edge 调试端口"
+                )
+            ws = websocket.create_connection(ws_url, timeout=2.5, suppress_origin=True)
+            cdp = _CDPClient(ws)
+            cdp.call("Page.enable", timeout=3)
+            cdp.call("Runtime.enable", timeout=3)
         cdp.call("Page.navigate", {"url": url}, timeout=5)
         # 等页面基本加载完成
         end = time.time() + 12.0
@@ -1790,12 +2138,14 @@ def parse_profile_with_browser(url: str, info: dict, limit: int, progress_cb=Non
             time.sleep(0.1)
 
         anchors: dict = {}
+        state_tokens: dict = {}
         last_snapshot = None
         last_height = -1
         same_rounds = 0
         page_title = ""
         body_text = ""
-        for _round in range(10):
+        max_rounds = max(10, min(100, int(limit) // 5 + 12))
+        for _round in range(max_rounds):
             if _cancelled():
                 raise HomepageCancelled()
             try:
@@ -1806,12 +2156,23 @@ def parse_profile_with_browser(url: str, info: dict, limit: int, progress_cb=Non
                 break
             page_title = str(snap.get("title") or page_title)
             body_text = str(snap.get("body") or body_text)
+            tokens = snap.get("tokens")
+            if isinstance(tokens, dict):
+                for k, v in tokens.items():
+                    if isinstance(k, str) and isinstance(v, str) and v:
+                        state_tokens[k.lower()] = v
             for a in snap.get("anchors") or []:
                 if isinstance(a, dict) and a.get("href"):
                     anchors.setdefault(a["href"], a)
             entries = homepages.extract_profile_entries(platform, list(anchors.values()), limit, body_text)
+            if platform == "xiaohongshu":
+                homepages.apply_xhs_tokens(entries, state_tokens)
             _report(len(entries))
-            if len(entries) >= limit:
+            missing_xhs_token = (
+                platform == "xiaohongshu"
+                and any("xsec_token=" not in e.get("url", "") for e in entries[:limit])
+            )
+            if len(entries) >= limit and not missing_xhs_token:
                 break
             height = snap.get("height") or 0
             snapshot = (len(anchors), height)
@@ -1837,6 +2198,8 @@ def parse_profile_with_browser(url: str, info: dict, limit: int, progress_cb=Non
         if _cancelled():
             raise HomepageCancelled()
         entries = homepages.extract_profile_entries(platform, list(anchors.values()), limit, body_text)
+        if platform == "xiaohongshu":
+            homepages.apply_xhs_tokens(entries, state_tokens)
         _report(len(entries), f"已抓取 {len(entries)} 个作品")
         if not entries:
             reason = "captcha" if any(k in (body_text or "").lower() for k in ("验证码", "安全验证", "captcha", "verify", "滑块")) else None
@@ -1875,14 +2238,12 @@ def parse_profile_with_browser(url: str, info: dict, limit: int, progress_cb=Non
                 ws.close()
         except Exception:
             pass
+        if live_tab_id and live_port:
+            _cdp_close_tab(live_port, live_tab_id)
         if proc is not None:
             try:
                 if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        timeout=4, creationflags=0x08000000,
-                    )
+                    _kill_process_tree(int(proc.pid))
                     try:
                         proc.wait(timeout=2)
                     except Exception:
@@ -2070,11 +2431,7 @@ def fetch_douyin_detail_browser(aweme_id: str, timeout: float = 8.0, force_refre
         if proc is not None:
             try:
                 if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        timeout=4, creationflags=0x08000000,
-                    )
+                    _kill_process_tree(int(proc.pid))
                     try:
                         proc.wait(timeout=2)
                     except Exception:
@@ -2233,7 +2590,8 @@ def parse_douyin(url: str, force_refresh: bool = False) -> dict:
     ct = item.get("create_time")
     if isinstance(ct, (int, float)) and ct > 0:
         upload_date = time.strftime("%Y-%m-%d", time.localtime(ct))
-    webpage_url = f"https://www.douyin.com/video/{aweme_id}" if aweme_id else final
+    is_note_link = any(x in ((url or "") + " " + (final or "")) for x in ("/note/", "/slides/"))
+    webpage_url = f"https://www.douyin.com/{'note' if is_note_link else 'video'}/{aweme_id}" if aweme_id else final
     cover_url = ""
     cover_list = (video.get("cover") or {}).get("url_list") or []
     if cover_list:
@@ -2249,7 +2607,9 @@ def parse_douyin(url: str, force_refresh: bool = False) -> dict:
             if urls:
                 gallery_urls.append(urls[0])
     if gallery_urls:
-        # 抖音图集作品
+        # 抖音图集 / 图文作品
+        if aweme_id:
+            webpage_url = f"https://www.douyin.com/note/{aweme_id}"
         thumb_bytes, thumb_ct = None, None
         try:
             thumb_bytes, thumb_ct = fetch_bytes(gallery_urls[0], ua=MOBILE_UA, referer="https://www.douyin.com/")
@@ -2263,10 +2623,21 @@ def parse_douyin(url: str, force_refresh: bool = False) -> dict:
         n = len(gallery_urls)
         public_opts = [{
             "id": "g0", "kind": "gallery", "label": f"图集 · {n} 张",
-            "note": "ZIP 打包下载", "ext": "zip", "size": None, "recommended": True,
+            "note": "直接保存原图 · 不打包", "ext": "jpg", "size": None, "recommended": True,
             "count": n,
         }]
-        internal = {"g0": {"id": "g0", "kind": "gallery", "label": f"图集 · {n} 张", "ext": "zip", "urls": gallery_urls}}
+        internal = {"g0": {"id": "g0", "kind": "gallery", "label": f"图集 · {n} 张", "ext": "jpg", "urls": gallery_urls}}
+        text_built = _make_text_note_option(
+            platform="抖音", webpage_url=webpage_url, title=desc, desc=item.get("desc") or "",
+            uploader=author, upload_date=upload_date,
+            label="笔记文字 · TXT", note="保存标题和正文为 TXT 文本", recommended=False,
+        )
+        if text_built:
+            _, text_public, text_internal = text_built
+            public_opts.append(text_public)
+            internal["t0"] = text_internal
+            internal["g0"]["note_text"] = text_internal["text"]
+            internal["g0"]["note_filename"] = text_internal["filename"]
         result = {
             "data": {
                 "kind": "gallery",
@@ -2290,6 +2661,16 @@ def parse_douyin(url: str, force_refresh: bool = False) -> dict:
     play_addr = video.get("play_addr") or {}
     uri = play_addr.get("uri")
     if not uri:
+        desc_raw = (item.get("desc") or "").strip()
+        if desc_raw:
+            if aweme_id:
+                webpage_url = f"https://www.douyin.com/note/{aweme_id}"
+            return build_text_note_result(
+                platform="抖音", extractor="抖音", source_url=url, webpage_url=webpage_url,
+                title="", desc=desc_raw, uploader=author, upload_date=upload_date,
+                view_count=play_count, cover_url=cover_url,
+                headers={"User-Agent": MOBILE_UA, "Referer": "https://www.douyin.com/"},
+            )
         raise UserError("没找到抖音视频播放地址，该作品可能不支持下载")
     tier_urls = []
     for ratio, label in DOUYIN_TIERS:
@@ -2726,10 +3107,12 @@ def nice_error(exc) -> str:
     msg = str(exc or "")
     msg = re.sub(r"^ERROR:\s*", "", msg).strip()
     low = msg.lower()
-    if "sign in" in low or "login" in low or "cookies" in low or "logged-in" in low or "members-only" in low:
-        return "该内容需要登录后才能访问，可在「设置」里填写 cookies.txt 后重试"
     if "unsupported url" in low:
         return "暂不支持这个链接，请确认粘贴的是完整视频页面链接"
+    if "当前笔记暂时无法浏览" in msg or "300031" in low:
+        return "这篇小红书笔记暂时无法查看（链接已失效，请重新复制分享链接或从主页列表选择）"
+    if "sign in" in low or "login" in low or "cookies" in low or "logged-in" in low or "members-only" in low:
+        return "该内容需要登录后才能访问，可在「设置 → 账号」登录对应平台，或填写 cookies.txt 后重试"
     if "private" in low:
         return "该作品是私密内容，无法下载"
     if "not available" in low or "removed" in low or "404" in low or "does not exist" in low:
@@ -2743,6 +3126,8 @@ def nice_error(exc) -> str:
     if "drm" in low:
         return "该内容受 DRM 保护，暂不支持下载"
     if "no video formats" in low or "requested format is not available" in low:
+        if "xiaohongshu" in low or "红书" in msg:
+            return "这篇小红书笔记没有可下载的图片或视频（可能是纯文字笔记）"
         return "没有找到可用的视频格式"
     return msg[:260] or "解析失败"
 
@@ -2757,8 +3142,27 @@ def _effective_cookie_file() -> str:
     return ""
 
 
-def _apply_ytdlp_cookie_opts(opts: dict) -> dict:
-    """Cookies 优先级：用户指定的 cookies.txt > 浏览器 Cookie > B 站扫码登录 Cookie。"""
+def _xhs_use_app_login(opts: dict, url: str) -> bool:
+    """小红书单条解析 / 下载复用应用内「小红书登录」的登录态。"""
+    if not url or not _is_xhs_url(url):
+        return False
+    live_cookie_file = _xhs_cookie_file_from_live_browser()
+    if live_cookie_file:
+        opts["cookiefile"] = live_cookie_file
+        return True
+    if _read_homepage_debug_port("xiaohongshu"):
+        return False  # 登录浏览器还开着，但 CDP 没能导出 Cookie
+    profile_dir = _homepage_profile_dir("xiaohongshu")
+    db = profile_dir / "Default" / "Network" / "Cookies"
+    if _file_readable(db):
+        # 浏览器已关闭：交给 yt-dlp 读取并解密该独立配置里的 Cookie
+        opts["cookiesfrombrowser"] = ("edge", str(profile_dir), None, None)
+        return True
+    return False
+
+
+def _apply_ytdlp_cookie_opts(opts: dict, url: str = "") -> dict:
+    """Cookies 优先级：用户指定的 cookies.txt > 浏览器 Cookie > 应用内平台登录态 > B 站扫码登录 Cookie。"""
     s = get_settings()
     cf = (s.get("cookies_file") or "").strip()
     if cf and Path(cf).expanduser().is_file():
@@ -2768,12 +3172,14 @@ def _apply_ytdlp_cookie_opts(opts: dict) -> dict:
     if browser in COOKIE_BROWSERS:
         opts["cookiesfrombrowser"] = (browser, None, None, None)
         return opts
+    if _xhs_use_app_login(opts, url):
+        return opts
     if BILI_COOKIE_FILE.is_file():
         opts["cookiefile"] = str(BILI_COOKIE_FILE)
     return opts
 
 
-def _base_ytdlp_opts() -> dict:
+def _base_ytdlp_opts(url: str = "") -> dict:
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -2785,7 +3191,7 @@ def _base_ytdlp_opts() -> dict:
         "retries": 2,
         "noprogress": True,
     }
-    _apply_ytdlp_cookie_opts(opts)
+    _apply_ytdlp_cookie_opts(opts, url)
     s = get_settings()
     if s.get("proxy"):
         opts["proxy"] = s["proxy"]
@@ -3140,10 +3546,387 @@ def build_ytdlp_result(info: dict, source_url: str, bm: dict = None) -> dict:
     }
 
 
+XHS_GALLERY_HEADERS = {
+    "User-Agent": DESKTOP_UA,
+    "Referer": "https://www.xiaohongshu.com/",
+}
+
+
+def _xhs_pick_image_url(img: dict) -> str:
+    """从小红书 imageList 单项中选清晰度最高且可下载的图片地址。"""
+    if not isinstance(img, dict):
+        return ""
+    ranked = []
+    for item in img.get("infoList") or []:
+        if not isinstance(item, dict):
+            continue
+        u = str(item.get("url") or "").strip()
+        if not u:
+            continue
+        scene = str(item.get("imageScene") or "").upper()
+        # WB_DFT 是默认大图；WB_PRV 是预览小图，放后面兜底
+        rank = 0 if scene == "WB_DFT" else 1 if scene == "WB_PRV" else 2
+        ranked.append((rank, u))
+    for key, rank in (("urlDefault", 0), ("url", 1)):
+        u = str(img.get(key) or "").strip()
+        if u:
+            ranked.append((rank, u))
+    if not ranked:
+        return ""
+    ranked.sort(key=lambda x: x[0])
+    u = ranked[0][1]
+    if u.startswith("http://"):
+        u = "https://" + u[7:]
+    return u
+
+
+def _xhs_state_from_html(html: str):
+    m = re.search(r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*</script>", html or "", re.S)
+    if not m:
+        return None
+    raw = m.group(1)
+    try:
+        txt = _ytdlp_js_to_json(raw) if _ytdlp_js_to_json else raw.replace("undefined", "null")
+        state = json.loads(txt)
+    except Exception:
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def _xhs_note_from_html(html: str, note_id: str):
+    state = _xhs_state_from_html(html)
+    if not state:
+        return None
+    note_root = state.get("note") or {}
+    detail_map = note_root.get("noteDetailMap") if isinstance(note_root, dict) else None
+    if not isinstance(detail_map, dict) or not detail_map:
+        return None
+    item = detail_map.get(note_id)
+    if not isinstance(item, dict):
+        item = next((v for v in detail_map.values() if isinstance(v, dict)), None)
+    if not isinstance(item, dict):
+        return None
+    note = item.get("note") if isinstance(item.get("note"), dict) else item
+    return note if isinstance(note, dict) else None
+
+
+def _xhs_fetch_error_message(final_url: str) -> str:
+    """识别小红书笔记页被重定向到登录 / 安全限制页时给出的准确提示。"""
+    if not final_url:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(final_url)
+    except Exception:
+        return ""
+    path = (parsed.path or "").lower()
+    q = urllib.parse.parse_qs(parsed.query or "")
+    code = str((q.get("error_code") or [""])[0]).strip()
+    msg = str((q.get("error_msg") or [""])[0]).strip()
+    if code == "300031" or "当前笔记暂时无法浏览" in msg:
+        return "这篇小红书笔记暂时无法查看（链接已失效，请重新复制分享链接或从主页列表选择）"
+    if code == "300011" or "账号异常" in msg:
+        return "小红书暂时限制访问这篇笔记（安全限制 300011：账号异常，请稍后重试）：链接可能已失效，请重新复制分享链接或稍后重试"
+    if code:
+        return f"小红书拒绝访问这篇笔记（错误码 {code}{'：' + msg if msg else ''}）：请重新复制分享链接或稍后重试"
+    if "/website-login/error" in path:
+        return "这篇小红书笔记暂时无法访问（链接可能已失效或受限），请重新复制分享链接后重试"
+    if path.startswith("/login") or path.startswith("/website-login"):
+        return "这篇小红书笔记需要登录后查看：请在「设置 → 账号」点「小红书登录」登录后再试"
+    return ""
+
+
+def _fetch_xhs_note_html(url: str) -> str:
+    """带应用内登录态读取小红书笔记页 HTML（用于解析图文笔记的图片列表）。"""
+    if yt_dlp is None:
+        return ""
+    opts = _base_ytdlp_opts(url)
+    try:
+        from yt_dlp.networking.common import Request as YdlRequest
+        req = YdlRequest(url, headers=dict(XHS_GALLERY_HEADERS))
+    except Exception:
+        req = urllib.request.Request(url, headers=dict(XHS_GALLERY_HEADERS))
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        with ydl.urlopen(req) as resp:
+            final_url = str(getattr(resp, "url", "") or "")
+            raw = resp.read()
+    fetch_error = _xhs_fetch_error_message(final_url)
+    if fetch_error:
+        raise UserError(fetch_error)
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+    if "__INITIAL_STATE__" not in text and (
+        "/fe-login/" in text or "website-login" in text or "formula-static/fe-login" in text
+    ):
+        raise UserError(
+            "这篇小红书笔记需要登录后查看，或分享链接已失效："
+            "请先在「设置 → 账号」点「小红书登录」登录，再重新复制完整分享链接解析"
+        )
+    return text
+
+
+def _xhs_note_upload_date(note: dict) -> str | None:
+    ts = note.get("time") or note.get("lastUpdateTime")
+    try:
+        if isinstance(ts, str):
+            ts = float(ts)
+        if not isinstance(ts, (int, float)) or ts <= 0:
+            return None
+        if ts > 1e12:
+            ts = ts / 1000.0
+        return time.strftime("%Y-%m-%d", time.localtime(ts))
+    except Exception:
+        return None
+
+
+def _make_text_note_option(*, platform: str, webpage_url: str, title: str, desc: str,
+                           uploader: str = "", upload_date: str | None = None,
+                           label: str = "笔记文字 · TXT", note: str = "保存标题和正文为 TXT 文本",
+                           recommended: bool = False):
+    """构造可下载的 TXT 选项（标题、作者/日期、正文、原文链接）。返回 (title, public_opt, internal_opt) 或 None。"""
+    title = re.sub(r"\s+", " ", str(title or "")).strip()
+    body = str(desc or "").strip()
+    if not title and not body:
+        return None
+    if not title:
+        title = re.sub(r"\s+", " ", body.splitlines()[0]).strip()[:40] or f"{platform}纯文字"
+    title = title[:120]
+    lines = [title]
+    meta = []
+    if uploader:
+        meta.append(f"作者：{uploader}")
+    if upload_date:
+        meta.append(f"日期：{upload_date}")
+    if meta:
+        lines.append(" · ".join(meta))
+    if body and body != title:
+        lines.append("")
+        lines.append(body)
+    if webpage_url:
+        lines.append("")
+        lines.append(f"原文：{webpage_url}")
+    text = "\n".join(lines).strip() + "\n"
+    public_opt = {
+        "id": "t0", "kind": "text", "label": label,
+        "note": note, "ext": "txt", "size": None,
+        "recommended": bool(recommended),
+    }
+    internal_opt = {
+        "id": "t0", "kind": "text", "label": label, "ext": "txt",
+        "text": text, "filename": title,
+    }
+    return title, public_opt, internal_opt
+
+
+def build_text_note_result(*, platform: str, extractor: str, source_url: str, webpage_url: str,
+                           title: str, desc: str, uploader: str = "", upload_date: str | None = None,
+                           view_count=None, cover_url: str = "", headers: dict = None) -> dict | None:
+    """把纯文字作品整理成可下载的 TXT（标题、作者/日期、正文、原文链接）。"""
+    built = _make_text_note_option(
+        platform=platform, webpage_url=webpage_url, title=title, desc=desc,
+        uploader=uploader, upload_date=upload_date,
+        label="纯文字 · TXT", note="保存正文为 TXT 文本", recommended=True,
+    )
+    if not built:
+        return None
+    title, public_opt, internal_opt = built
+    internal = {"t0": internal_opt}
+    thumb_bytes, thumb_ct = None, None
+    if cover_url:
+        hdrs = headers or {}
+        try:
+            thumb_bytes, thumb_ct = fetch_bytes(
+                cover_url,
+                ua=hdrs.get("User-Agent") or MOBILE_UA,
+                referer=hdrs.get("Referer") or "https://www.douyin.com/",
+                timeout=8, max_bytes=20 * 1024 * 1024,
+            )
+        except Exception:
+            thumb_bytes, thumb_ct = None, None
+    return {
+        "data": {
+            "kind": "text",
+            "url": webpage_url or source_url,
+            "info": {
+                "title": title,
+                "uploader": uploader,
+                "duration": None,
+                "upload_date": upload_date,
+                "view_count": view_count,
+                "extractor": extractor,
+                "webpage_url": webpage_url or source_url,
+            },
+            "options": [public_opt],
+        },
+        "internal_options": internal,
+        "engine": "direct",
+        "source_url": source_url,
+        "thumb": (thumb_bytes, thumb_ct) if thumb_bytes else None,
+        "gallery_urls": [],
+    }
+
+
+def parse_xhs_gallery(url: str):
+    """解析小红书图文笔记 / 纯文字笔记：图文直接保存原图，纯文字保存 TXT；视频笔记或失败返回 None 交给 yt-dlp。"""
+    if not url or not _is_xhs_url(url):
+        return None
+    nid = homepages.xhs_note_id(url)
+    if not nid:
+        return None
+    try:
+        html = _fetch_xhs_note_html(url)
+    except UserError:
+        raise
+    except Exception:
+        return None
+    note = _xhs_note_from_html(html, nid)
+    if not note:
+        return None
+    # 视频笔记交给 yt-dlp 解析原始视频流
+    if note.get("video") or str(note.get("type") or "").lower() == "video":
+        return None
+    image_urls = []
+    for img in note.get("imageList") or []:
+        u = _xhs_pick_image_url(img)
+        if u and u not in image_urls:
+            image_urls.append(u)
+    desc_raw = str(note.get("desc") or "").strip()
+    upload_date = _xhs_note_upload_date(note)
+    user = note.get("user") or {}
+    uploader = str(user.get("nickname") or user.get("nickName") or "").strip() if isinstance(user, dict) else ""
+    webpage_url = f"https://www.xiaohongshu.com/explore/{nid}"
+    try:
+        if note.get("xsecToken"):
+            webpage_url += "?" + urllib.parse.urlencode({
+                "xsec_token": str(note.get("xsecToken")), "xsec_source": "pc_user",
+            })
+    except Exception:
+        pass
+    if not image_urls:
+        return build_text_note_result(
+            platform="小红书", extractor="小红书", source_url=url, webpage_url=webpage_url,
+            title=str(note.get("title") or ""), desc=desc_raw, uploader=uploader,
+            upload_date=upload_date, headers=dict(XHS_GALLERY_HEADERS),
+        )
+
+    n = len(image_urls)
+    title = re.sub(r"\s+", " ", str(note.get("title") or "")).strip()
+    if not title:
+        title = re.sub(r"\s+", " ", desc_raw).strip()[:40] or f"小红书图文 {nid}"
+    # 预览/队列缩略图使用第一张图；失败不影响解析
+    thumb_bytes, thumb_ct = None, None
+    try:
+        thumb_bytes, thumb_ct = fetch_bytes(
+            image_urls[0], ua=DESKTOP_UA, referer=XHS_GALLERY_HEADERS["Referer"],
+            timeout=8, max_bytes=20 * 1024 * 1024,
+        )
+    except Exception:
+        thumb_bytes, thumb_ct = None, None
+
+    public_opt = {
+        "id": "g0", "kind": "gallery", "label": f"图文 · {n} 张",
+        "note": "直接保存原图 · 不打包", "ext": "jpg", "size": None,
+        "recommended": True, "count": n,
+    }
+    internal = {
+        "g0": {
+            "id": "g0", "kind": "gallery", "label": public_opt["label"], "ext": "jpg",
+            "urls": list(image_urls), "headers": dict(XHS_GALLERY_HEADERS),
+        }
+    }
+    public_options = [public_opt]
+    text_built = _make_text_note_option(
+        platform="小红书", webpage_url=webpage_url, title=title, desc=desc_raw,
+        uploader=uploader, upload_date=upload_date,
+        label="笔记文字 · TXT", note="保存标题和正文为 TXT 文本", recommended=False,
+    )
+    if text_built:
+        _, text_public, text_internal = text_built
+        public_options.append(text_public)
+        internal["t0"] = text_internal
+        internal["g0"]["note_text"] = text_internal["text"]
+        internal["g0"]["note_filename"] = text_internal["filename"]
+    return {
+        "data": {
+            "kind": "gallery",
+            "url": webpage_url,
+            "info": {
+                "title": title,
+                "uploader": uploader,
+                "duration": None,
+                "upload_date": upload_date,
+                "view_count": None,
+                "extractor": "小红书",
+                "webpage_url": webpage_url,
+            },
+            "options": public_options,
+            "gallery_count": n,
+        },
+        "internal_options": internal,
+        "engine": "direct",
+        "source_url": url,
+        "thumb": (thumb_bytes, thumb_ct) if thumb_bytes else None,
+        "gallery_urls": list(image_urls),
+        "gallery_headers": dict(XHS_GALLERY_HEADERS),
+    }
+
+
+def _append_xhs_text_option(result: dict, url: str) -> dict:
+    """给小红书视频笔记追加「笔记文字 · TXT」选项；失败不影响视频解析。"""
+    if not isinstance(result, dict) or result.get("kind") == "playlist":
+        return result
+    nid = homepages.xhs_note_id(url)
+    if not nid:
+        return result
+    data = result.get("data") or {}
+    options = data.get("options") or []
+    if any(o.get("kind") == "text" or o.get("id") == "t0" for o in options if isinstance(o, dict)):
+        return result
+    try:
+        html = _fetch_xhs_note_html(url)
+    except Exception:
+        return result
+    note = _xhs_note_from_html(html, nid)
+    if not note:
+        return result
+    info = data.get("info") or {}
+    user = note.get("user") or {}
+    uploader = str(user.get("nickname") or user.get("nickName") or "").strip() if isinstance(user, dict) else ""
+    built = _make_text_note_option(
+        platform="小红书",
+        webpage_url=str(data.get("url") or info.get("webpage_url") or url),
+        title=str(note.get("title") or info.get("title") or ""),
+        desc=str(note.get("desc") or ""),
+        uploader=uploader or str(info.get("uploader") or ""),
+        upload_date=_xhs_note_upload_date(note) or info.get("upload_date"),
+        label="笔记文字 · TXT", note="保存标题和正文为 TXT 文本", recommended=False,
+    )
+    if not built:
+        return result
+    _, text_public, text_internal = built
+    data.setdefault("options", []).append(text_public)
+    internal_options = result.setdefault("internal_options", {})
+    internal_options["t0"] = text_internal
+    # 附带笔记文字到推荐视频选项，下载视频时自动一并保存 TXT
+    video_ids = [o.get("id") for o in data.get("options") or []
+                 if isinstance(o, dict) and o.get("kind") == "video"]
+    if video_ids:
+        rec_id = next((o.get("id") for o in data.get("options") or []
+                       if isinstance(o, dict) and o.get("kind") == "video" and o.get("recommended")), video_ids[0])
+        if rec_id:
+            vopt = internal_options.setdefault(rec_id, {})
+            if isinstance(vopt, dict):
+                vopt["note_text"] = text_internal["text"]
+                vopt["note_filename"] = text_internal["filename"]
+    return result
+
+
 def parse_ytdlp(url: str, bm: dict = None) -> dict:
+    if _is_xhs_url(url) and homepages.xhs_note_id(url):
+        gallery = parse_xhs_gallery(url)
+        if gallery is not None:
+            return gallery
     if yt_dlp is None:
         raise UserError("缺少 yt-dlp 依赖，请重新运行 start.bat 安装依赖")
-    opts = _base_ytdlp_opts()
+    opts = _base_ytdlp_opts(url)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -3185,7 +3968,10 @@ def parse_ytdlp(url: str, bm: dict = None) -> dict:
         entries = [e for e in info["entries"] if e]
         if entries:
             info = entries[0]
-    return build_ytdlp_result(info, url, bm)
+    result = build_ytdlp_result(info, url, bm)
+    if _is_xhs_url(url):
+        result = _append_xhs_text_option(result, url)
+    return result
 
 
 def _homepage_limit() -> int:
@@ -3193,7 +3979,7 @@ def _homepage_limit() -> int:
         v = int(get_settings().get("homepage_items") or 30)
     except Exception:
         v = 30
-    return max(1, min(100, v))
+    return max(1, min(homepages.MAX_HOMEPAGE_ITEMS, v))
 
 
 def _homepage_ytdlp_error(exc, hp: dict) -> str:
@@ -3214,7 +4000,7 @@ def _homepage_ytdlp_error(exc, hp: dict) -> str:
 def _parse_homepage_ytdlp(url: str, hp: dict, limit: int) -> dict:
     if yt_dlp is None:
         raise UserError("缺少 yt-dlp 依赖，请重新安装依赖")
-    opts = _base_ytdlp_opts()
+    opts = _base_ytdlp_opts(url)
     opts["noplaylist"] = False
     opts["playlistend"] = limit
     opts["extract_flat"] = "in_playlist"
@@ -3291,7 +4077,7 @@ def parse_homepage(url: str, hp: dict, progress_cb=None, cancel_event=None) -> d
     platform = (hp or {}).get("platform") or ""
     limit = _homepage_limit()
     if platform in ("xiaohongshu", "douyin"):
-        return parse_profile_with_browser(url, hp, min(limit, 50), progress_cb=progress_cb, cancel_event=cancel_event)
+        return parse_profile_with_browser(url, hp, limit, progress_cb=progress_cb, cancel_event=cancel_event)
     if platform == "kuaishou":
         raise UserError("快手主页批量暂不支持；快手单条作品可直接粘贴分享链接下载")
     if progress_cb:
@@ -3318,6 +4104,9 @@ def parse_any(raw_text: str, force_refresh: bool = False) -> dict:
             hp2 = homepages.detect_homepage(resolved)
             if hp2:
                 url, hp = resolved, hp2
+            elif homepages.xhs_note_id(resolved):
+                # 小红书单条笔记短链：把带 xsec_token 的真实笔记地址交给 yt-dlp
+                url = resolved
     if hp:
         return decorate_playlist_result(parse_homepage(url, hp))
     if is_douyin_url(url):
@@ -3756,6 +4545,7 @@ def finish_media_session(result: dict) -> dict:
         "data": result["data"],
         "thumb": result.get("thumb"),
         "gallery_urls": result.get("gallery_urls") or [],
+        "gallery_headers": result.get("gallery_headers") or {},
     })
     out = dict(result["data"])
     out["sid"] = sess["sid"]
@@ -3957,6 +4747,7 @@ def add_job(sid: str, option_id: str, folder: str = "", playlist_index=None) -> 
         "quality": (pub_opt or {}).get("label") or "",
         "index": playlist_index,
         "folder": job["folder"],
+        "note_folder": _note_folder_name(info, opt.get("kind") or ""),
         "gallery_urls": list(sess.get("gallery_urls") or []),
     }
     job["payload"] = payload
@@ -4012,7 +4803,7 @@ def add_playlist_jobs(entries, folder: str = "", skip_downloaded: bool = True, p
                 raise UserError("暂不支持嵌套合集")
             rec = pick_batch_video_option(res.get("options") or [])
             if not rec:
-                raise UserError("没有可下载的视频画质")
+                raise UserError("没有可下载的内容")
             job = add_job(res["sid"], rec["id"], folder=folder, playlist_index=e.get("index"))
             added.append({"id": job.get("id"), "title": job.get("title"), "label": rec.get("label")})
             outcome = "added"
@@ -4037,9 +4828,14 @@ def _option_height(opt: dict) -> int:
 
 
 def pick_batch_video_option(options, preset: str = None) -> dict | None:
-    """按批量默认画质选视频档：best 用推荐档；1080/720 选不超过上限的最高档。"""
-    vids = [o for o in (options or []) if isinstance(o, dict) and o.get("kind") == "video"]
+    """按批量默认画质选视频档：best 用推荐档；1080/720 选不超过上限的最高档；无视频时依次回退图集、纯文字。"""
+    opts = [o for o in (options or []) if isinstance(o, dict)]
+    vids = [o for o in opts if o.get("kind") == "video"]
     if not vids:
+        for fallback_kind in ("gallery", "text"):
+            cands = [o for o in opts if o.get("kind") == fallback_kind]
+            if cands:
+                return next((o for o in cands if o.get("recommended")), cands[0])
         return None
     if preset is None:
         preset = get_settings().get("batch_quality") or "best"
@@ -4255,7 +5051,7 @@ def _job_template_meta(payload: dict) -> dict:
 
 def _record_download_from_job(job_id: str, payload: dict, primary: dict) -> None:
     opt = (payload or {}).get("opt") or {}
-    if opt.get("kind") not in ("video", "audio", "gallery"):
+    if opt.get("kind") not in ("video", "audio", "gallery", "text"):
         return
     key = (payload or {}).get("archive_key") or media_archive_key((payload or {}).get("url") or "")
     if not key:
@@ -4265,6 +5061,40 @@ def _record_download_from_job(job_id: str, payload: dict, primary: dict) -> None
         title = (job or {}).get("title") or (payload or {}).get("title") or ""
     record_download(key, title, primary.get("path") or "", primary.get("size"),
                     (payload or {}).get("url") or "")
+
+
+def _note_folder_name(info: dict, kind: str = "") -> str:
+    """小红书 / 抖音笔记的专属文件夹名：日期 + 笔记标题（无标题时用正文首行）。"""
+    if kind not in ("video", "gallery", "text"):
+        return ""
+    extractor = str((info or {}).get("extractor") or "").lower()
+    if not any(k in extractor for k in ("小红书", "xiaohongshu", "抖音", "douyin")):
+        return ""
+    title = re.sub(r"\s+", " ", str((info or {}).get("title") or "")).strip()
+    if not title:
+        return ""
+    date = str((info or {}).get("upload_date") or "").strip() or time.strftime("%Y-%m-%d")
+    text = safe_filename(title, max_len=80).strip(" .")
+    if not text:
+        return ""
+    return safe_filename(f"{date} {text}", max_len=120).strip(" .")
+
+
+def _write_companion_text(temp_dir: Path, opt: dict, title: str = "") -> Path | None:
+    """把笔记文字随图片/视频一并写入临时目录，下载完成时一起移入目标文件夹。"""
+    text = str((opt or {}).get("note_text") or "")
+    if not text.strip():
+        return None
+    base = safe_filename(
+        (opt or {}).get("note_filename") or title or "笔记文字", max_len=120,
+    ).strip(" .") or "笔记文字"
+    if not base.lower().endswith(".txt"):
+        base += ".txt"
+    dest = temp_dir / base
+    if dest.exists():
+        dest = temp_dir / f"{Path(base).stem}_文字.txt"
+    dest.write_text(text, encoding="utf-8")
+    return dest
 
 
 def _move_temp_to_download(job_id: str, temp_dir: Path, download_dir: Path, title_hint: str = "", payload: dict = None):
@@ -4283,10 +5113,16 @@ def _move_temp_to_download(job_id: str, temp_dir: Path, download_dir: Path, titl
         if folder_name:
             dest_dir = download_dir / folder_name
             dest_dir.mkdir(parents=True, exist_ok=True)
+    raw_note_folder = str((payload or {}).get("note_folder") or "").strip()
+    if raw_note_folder:
+        note_folder = safe_filename(raw_note_folder, max_len=120).strip(" .")
+        if note_folder:
+            dest_dir = dest_dir / note_folder
+            dest_dir.mkdir(parents=True, exist_ok=True)
     tpl = str(get_settings().get("filename_template") or "").strip()
     meta = _job_template_meta(payload or {}) if payload else {}
-    # 最大的文件为主文件，其余（字幕/封面/弹幕）按名字排序
-    candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
+    # 媒体文件优先（避免随附 TXT 体积更大时抢主文件位置），同类按文件大小降序
+    candidates.sort(key=lambda p: (0 if p.suffix.lower() == ".txt" else 1, p.stat().st_size), reverse=True)
     for idx, p in enumerate(candidates):
         name = safe_filename(p.name, max_len=140)
         if idx == 0 and tpl and payload:
@@ -4447,29 +5283,42 @@ def run_direct_job(job_id: str, payload: dict, cancel_event: threading.Event):
         if not urls:
             raise RuntimeError("图集为空")
         n = len(urls)
-        img_paths = []
+        base = safe_filename(title or "图片", max_len=100).strip(" .") or "图片"
+        if Path(base).suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+            base = Path(base).stem or "图片"
+        width = 2 if n < 100 else len(str(n))
+        gh = opt.get("headers") or {}
+        gua = gh.get("User-Agent") or MOBILE_UA
+        gref = gh.get("Referer") or "https://www.douyin.com/"
         for i, u in enumerate(urls):
             if cancel_event.is_set():
                 raise DownloadCancelled("用户取消")
-            path = temp_dir / f"{i + 1:02d}.jpg"
+            stem = base if n == 1 else f"{base}_{i + 1:0{width}d}"
             try:
-                data, ct = fetch_bytes(u, ua=MOBILE_UA, referer="https://www.douyin.com/", timeout=20, max_bytes=30 * 1024 * 1024)
-                imgext = {"image/png": "png", "image/webp": "webp"}.get(ct, "jpg")
-                path = temp_dir / f"{i + 1:02d}.{imgext}"
+                data, ct = fetch_bytes(
+                    u, ua=gua, referer=gref, timeout=25, max_bytes=40 * 1024 * 1024,
+                )
+                imgext = {"image/png": "png", "image/webp": "webp", "image/jpeg": "jpg", "image/gif": "gif"}.get(ct, "jpg")
+                path = temp_dir / f"{stem}.{imgext}"
                 path.write_bytes(data)
             except Exception:
-                _stream_to_file(u, path, job_id, cancel_event, pct_from=i / n * 90, pct_to=(i + 1) / n * 90)
-            img_paths.append(path)
+                # 无法拿到 Content-Type 时按 jpg 落地，保证文件仍可直接打开
+                path = temp_dir / f"{stem}.jpg"
+                _stream_to_file(u, path, job_id, cancel_event, headers=gh or None,
+                                pct_from=i / n * 90, pct_to=(i + 1) / n * 90)
             update_job(job_id, progress=round((i + 1) / n * 90, 1), downloaded=i + 1, total=n)
-        zip_path = temp_dir / f"{safe_filename(title)}.zip"
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for i, p in enumerate(img_paths):
-                zf.write(p, arcname=f"{i + 1:02d}.{p.suffix.lstrip('.')}")
-        for p in img_paths:
-            try:
-                p.unlink()
-            except Exception:
-                pass
+        _write_companion_text(temp_dir, opt, title)
+    elif kind == "text":
+        text = str(opt.get("text") or "")
+        if not text.strip():
+            raise RuntimeError("文本内容为空")
+        base = safe_filename(opt.get("filename") or title or "纯文字", max_len=120).strip(" .") or "纯文字"
+        if not base.lower().endswith(".txt"):
+            base += ".txt"
+        dest = temp_dir / base
+        dest.write_text(text, encoding="utf-8")
+        nbytes = dest.stat().st_size
+        update_job(job_id, progress=96, downloaded=nbytes, total=nbytes, speed=None, eta=None)
     elif kind == "video":
         url = opt.get("direct_url") or ""
         if not url:
@@ -4581,7 +5430,7 @@ def run_ytdlp_job(job_id: str, payload: dict, cancel_event: threading.Event):
     }
     if FFMPEG_EXE:
         opts["ffmpeg_location"] = FFMPEG_EXE
-    _apply_ytdlp_cookie_opts(opts)
+    _apply_ytdlp_cookie_opts(opts, payload.get("url") or "")
     s = get_settings()
     if s.get("proxy"):
         opts["proxy"] = s["proxy"]
@@ -4624,6 +5473,8 @@ def run_ytdlp_job(job_id: str, payload: dict, cancel_event: threading.Event):
         raise RuntimeError(nice_error(exc))
     if cancel_event.is_set():
         raise DownloadCancelled("用户取消")
+    if kind == "video":
+        _write_companion_text(temp_dir, opt, payload.get("title") or "")
     files, primary = _move_temp_to_download(job_id, temp_dir, download_dir, payload.get("title"), payload)
     update_job(
         job_id, force=True, status="done", progress=100, speed=None, eta=None,
@@ -4960,7 +5811,13 @@ class Handler(BaseHTTPRequestHandler):
                             data, ct = cache[idx]
                         else:
                             try:
-                                data, ct = fetch_bytes(urls[idx], ua=MOBILE_UA, referer="https://www.douyin.com/", timeout=15)
+                                gh = sess.get("gallery_headers") or {}
+                                data, ct = fetch_bytes(
+                                    urls[idx],
+                                    ua=gh.get("User-Agent") or MOBILE_UA,
+                                    referer=gh.get("Referer") or "https://www.douyin.com/",
+                                    timeout=15,
+                                )
                                 cache[idx] = (data, ct)
                             except Exception:
                                 data = None
