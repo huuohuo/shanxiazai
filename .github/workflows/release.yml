@@ -66,7 +66,7 @@ jobs:
           $ver = $env:APP_VERSION
           $asset = $env:RELEASE_ASSET
           $sum = $env:RELEASE_CHECKSUM
-          $notes = "Windows x64 免安装版，解压后运行「闪下载.exe」。`n`n本次更新（$ver）：`n- 运行日志弹窗新增「复制日志」按钮，反馈问题可一键复制当前日志`n- 更新 README 首页预览图与 v2.6.0 空闲内存、CPU、GPU 实测数据`n- 优化首次克隆后的静态资源还原流程，补充单测覆盖（83 项）"
+          $notes = "Windows x64 免安装版，解压后运行「闪下载.exe」。`n`n本次更新（$ver）：`n- 小红书图文笔记原图直接保存，不再打包 ZIP；每条笔记按「日期 标题」建立文件夹`n- 小红书 / 抖音图文、视频与纯文字笔记自动附带笔记文字 TXT`n- 本地已删除文件的下载记录自动失效，可重新下载`n- 小红书登录态与平台限制提示修复，主页抓取上限最高 500`n- 设置页标注各项上限数量"
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag $asset $sum --title "闪下载 $ver" --notes $notes
